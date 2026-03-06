@@ -1,0 +1,246 @@
+"""
+minimal_length_only_polymer_ode.py
+
+A minimal ODE model for prebiotic polymer dynamics when catalytic activity is
+assigned randomly and polymer composition is not used. In this coarse-grained
+view, species are indexed only by polymer length n = 1..Lmax.
+
+State:
+    x[n-1] = concentration of polymers of length n
+
+Reactions (terminal-only):
+    X_n + X_1  <->  X_{n+1}    for n = 1..Lmax-1
+
+Kinetics:
+    forward_n = (k_f0[n] + sum_c alpha_f[c,n] * x_c) * x_n * x_1
+    reverse_n = (k_r0[n] + sum_c alpha_r[c,n] * x_c) * x_{n+1}
+
+ODE:
+    dX_1/dt includes food inflow, decay, and all monomer consumption/release
+    dX_n/dt includes production from n-1, loss to n+1, reverse reactions, decay
+
+This is the minimal scheme consistent with the user's modeling decision:
+if catalytic activity is assigned independently of polymer composition,
+sequence identity is not informative and a length-only distribution is the
+natural coarse-graining.
+
+Requirements:
+    numpy
+    scipy
+    matplotlib
+"""
+
+from dataclasses import dataclass
+from typing import Dict, Tuple
+import numpy as np
+from scipy.integrate import solve_ivp
+import matplotlib.pyplot as plt
+
+
+@dataclass
+class ModelParams:
+    Lmax: int = 8
+    food_inflow_len1: float = 0.08
+    decay_base: float = 0.02
+    decay_len_slope: float = 0.0
+
+    # spontaneous rates for X_n + X_1 <-> X_{n+1}, indexed by n=1..Lmax-1
+    k_f0: float = 1e-4
+    k_r0: float = 5e-5
+
+    # sparse random catalysis
+    p_is_catalyst: float = 0.6
+    p_catalyzes_step: float = 0.25
+    cat_low: float = 1e1
+    cat_high: float = 1e3
+
+    # numerics
+    t_end: float = 400.0
+    n_eval: int = 2000
+    seed: int = 123
+
+
+class LengthOnlyPolymerModel:
+    def __init__(self, params: ModelParams):
+        self.p = params
+        self.rng = np.random.default_rng(params.seed)
+        self.lengths = np.arange(1, params.Lmax + 1)
+
+        # reaction step n means X_n + X_1 <-> X_{n+1}, for n=1..Lmax-1
+        self.n_steps = params.Lmax - 1
+
+        self.alpha_f, self.alpha_r = self._sample_random_catalysis()
+        self.decay = self._build_decay_vector()
+
+    def _log_uniform(self, low: float, high: float) -> float:
+        return 10 ** self.rng.uniform(np.log10(low), np.log10(high))
+
+    def _build_decay_vector(self) -> np.ndarray:
+        # decay for lengths 1..Lmax
+        return np.array([
+            self.p.decay_base + self.p.decay_len_slope * n
+            for n in self.lengths
+        ], dtype=float)
+
+    def _sample_random_catalysis(self) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        alpha_f[c, n-1] = catalytic enhancement contributed by catalyst length c+1
+                          to forward step X_n + X_1 -> X_{n+1}
+        alpha_r[c, n-1] = catalytic enhancement for reverse step X_{n+1} -> X_n + X_1
+        """
+        L = self.p.Lmax
+        S = self.n_steps
+
+        alpha_f = np.zeros((L, S), dtype=float)
+        alpha_r = np.zeros((L, S), dtype=float)
+
+        catalyst_mask = self.rng.random(L) < self.p.p_is_catalyst
+
+        for c in range(L):
+            if not catalyst_mask[c]:
+                continue
+            for s in range(S):
+                if self.rng.random() < self.p.p_catalyzes_step:
+                    alpha_f[c, s] = self._log_uniform(self.p.cat_low, self.p.cat_high)
+                if self.rng.random() < self.p.p_catalyzes_step:
+                    alpha_r[c, s] = self._log_uniform(self.p.cat_low, self.p.cat_high)
+
+        return alpha_f, alpha_r
+
+    def rhs(self, t: float, x: np.ndarray) -> np.ndarray:
+        x = np.maximum(x, 0.0)
+        dx = np.zeros_like(x)
+
+        # inflow only for monomer X_1
+        dx[0] += self.p.food_inflow_len1
+
+        # first-order decay
+        dx -= self.decay * x
+
+        x1 = x[0]
+
+        # reaction steps n=1..Lmax-1
+        # step index s corresponds to n = s+1, reaction X_n + X_1 <-> X_{n+1}
+        for s in range(self.n_steps):
+            n_idx = s          # X_n at x[s]
+            np1_idx = s + 1    # X_{n+1} at x[s+1]
+
+            kf_eff = self.p.k_f0 + np.dot(self.alpha_f[:, s], x)
+            kr_eff = self.p.k_r0 + np.dot(self.alpha_r[:, s], x)
+
+            v_f = kf_eff * x[n_idx] * x1
+            v_r = kr_eff * x[np1_idx]
+
+            # X_n + X_1 <-> X_{n+1}
+            dx[n_idx] += -v_f + v_r
+            dx[0]     += -v_f + v_r
+            dx[np1_idx] += +v_f - v_r
+
+        return dx
+
+    def simulate(self, x0: np.ndarray = None):
+        if x0 is None:
+            x0 = np.zeros(self.p.Lmax, dtype=float)
+            x0[0] = 1.0  # initial monomer concentration
+
+        t_eval = np.linspace(0.0, self.p.t_end, self.p.n_eval)
+        sol = solve_ivp(
+            self.rhs,
+            (0.0, self.p.t_end),
+            x0,
+            t_eval=t_eval,
+            method="LSODA",
+            rtol=1e-7,
+            atol=1e-10
+        )
+        return sol
+
+    def random_initial_conditions(self, n_trials: int = 20, sigma: float = 1.0):
+        base = np.full(self.p.Lmax, 1e-6, dtype=float)
+        base[0] = 1.0
+        xs = []
+        for _ in range(n_trials):
+            noise = self.rng.lognormal(mean=0.0, sigma=sigma, size=self.p.Lmax)
+            xs.append(base * noise)
+        return xs
+
+    def scan_endpoints(self, n_trials: int = 20, sigma: float = 1.0) -> np.ndarray:
+        endpoints = []
+        for x0 in self.random_initial_conditions(n_trials=n_trials, sigma=sigma):
+            sol = self.simulate(x0=x0)
+            endpoints.append(sol.y[:, -1])
+        return np.array(endpoints)
+
+    def report(self) -> Dict[str, np.ndarray]:
+        return {
+            "alpha_f": self.alpha_f.copy(),
+            "alpha_r": self.alpha_r.copy(),
+            "decay": self.decay.copy(),
+            "lengths": self.lengths.copy(),
+        }
+
+
+def plot_trajectory(sol, title="Length-only polymer ODE"):
+    plt.figure(figsize=(9, 6))
+    Lmax = sol.y.shape[0]
+    for i in range(Lmax):
+        plt.plot(sol.t, sol.y[i], label=f"L={i+1}")
+    plt.xlabel("time")
+    plt.ylabel("concentration")
+    plt.title(title)
+    plt.legend(ncol=2)
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_endpoint_distribution(endpoints: np.ndarray):
+    total_mass = endpoints.sum(axis=1)
+    mean_length = (endpoints * np.arange(1, endpoints.shape[1] + 1)).sum(axis=1) / np.maximum(total_mass, 1e-12)
+
+    plt.figure(figsize=(7, 5))
+    plt.scatter(total_mass, mean_length)
+    plt.xlabel("total concentration")
+    plt.ylabel("mean polymer length")
+    plt.title("Endpoint summary across initial conditions")
+    plt.tight_layout()
+    plt.show()
+
+
+def main():
+    params = ModelParams(
+        Lmax=8,
+        food_inflow_len1=0.08,
+        decay_base=0.02,
+        decay_len_slope=0.0,
+        k_f0=1e-4,
+        k_r0=5e-5,
+        p_is_catalyst=0.6,
+        p_catalyzes_step=0.25,
+        cat_low=1e1,
+        cat_high=1e3,
+        t_end=400.0,
+        n_eval=2000,
+        seed=123,
+    )
+
+    model = LengthOnlyPolymerModel(params)
+
+    print("Forward catalytic matrix alpha_f (rows=catalyst length, cols=step n->n+1):")
+    print(model.alpha_f)
+    print("\nReverse catalytic matrix alpha_r:")
+    print(model.alpha_r)
+
+    sol = model.simulate()
+    print("\nFinal concentrations by length:")
+    for i, val in enumerate(sol.y[:, -1], start=1):
+        print(f"L={i}: {val:.6g}")
+
+    plot_trajectory(sol, title="Minimal length-only polymer model")
+
+    endpoints = model.scan_endpoints(n_trials=24, sigma=1.0)
+    print("\nEndpoints shape:", endpoints.shape)
+    plot_endpoint_distribution(endpoints)
+
+
+if __name__ == "__main__":
+    main()
